@@ -26,6 +26,7 @@ public class Hook implements IXposedHookLoadPackage {
                 done = true;
                 try {
                     install(c);
+                    diagnose(c, ((View) m.args[0]).getContext().getClassLoader());
                     XposedBridge.log("CCFix: installed");
                 } catch (Throwable t) {
                     XposedBridge.log(t);
@@ -54,6 +55,45 @@ public class Hook implements IXposedHookLoadPackage {
                 if (state == 2 || (state == 1 && dragging(panel))) m.setResult(false);
             }
         });
+    }
+
+    // Diagnostic build: writes the values to the LSPosed log whenever they change.
+    private static String last = "";
+
+    private static void diagnose(Class<?> center, ClassLoader systemUi) throws Exception {
+        ClassLoader cl = center.getClassLoader();
+        final Class<?> host = Class.forName(PKG + "CCHost", false, cl);
+        final Class<?> panel = Class.forName(PKG + "ControlCenter", false, cl);
+        XC_MethodHook log = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam m) {
+                try {
+                    float e = XposedHelpers.getStaticFloatField(panel, "expansion");
+                    String now = "state=" + XposedHelpers.getStaticIntField(host, "barState")
+                            + " split=" + XposedHelpers.getStaticIntField(panel, "splitState")
+                            + " exp=" + Math.round(e * 10) / 10f
+                            + " track=" + XposedHelpers.getStaticBooleanField(panel, "tracking");
+                    if (m.method.getName().toLowerCase().contains("drag")) now += " via " + m.method.getName();
+                    if (!now.equals(last)) {
+                        last = now;
+                        XposedBridge.log("CCFix " + now);
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log(t);
+                }
+            }
+        };
+        XposedBridge.hookAllMethods(center, "update", log);
+        XposedBridge.hookAllMethods(panel, "onExpansion", log);
+        XposedBridge.hookAllMethods(panel, "onSplitState", log);
+        try {
+            Class<?> drag = Class.forName(
+                    "com.android.systemui.statusbar.LockscreenShadeTransitionController", false, systemUi);
+            for (java.lang.reflect.Method method : drag.getDeclaredMethods()) {
+                if (method.getName().toLowerCase().contains("dragdownamount")) XposedBridge.hookMethod(method, log);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
     }
 
     // True while the shade is being pulled down, before the state has changed to 2.
