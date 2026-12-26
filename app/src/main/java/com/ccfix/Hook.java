@@ -36,6 +36,7 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static void install(Class<?> center) throws Exception {
         final Class<?> host = Class.forName(PKG + "CCHost", false, center.getClassLoader());
+        final Class<?> panel = Class.forName(PKG + "ControlCenter", false, center.getClassLoader());
         XC_MethodHook scope = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam m) { DEPTH.get()[0]++; }
             @Override protected void afterHookedMethod(MethodHookParam m) { DEPTH.get()[0]--; }
@@ -48,10 +49,23 @@ public class Hook implements IXposedHookLoadPackage {
         XposedBridge.hookAllMethods(host, "lockScreenUp", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam m) {
                 if (DEPTH.get()[0] <= 0 || !Boolean.TRUE.equals(m.getResult())) return;
-                // 2 = shade pulled down over the lock screen; 1 = plain lock screen
-                if (XposedHelpers.getStaticIntField(host, "barState") == 2) m.setResult(false);
+                // 2 = shade pulled down over the lock screen; 1 = lock screen, possibly mid-drag
+                int state = XposedHelpers.getStaticIntField(host, "barState");
+                if (state == 2 || (state == 1 && dragging(panel))) m.setResult(false);
             }
         });
+    }
+
+    // True while the shade is being pulled down, before the state has changed to 2.
+    // A lock screen at rest is neither tracked by a finger nor partly expanded.
+    private static boolean dragging(Class<?> panel) {
+        try {
+            float e = XposedHelpers.getStaticFloatField(panel, "expansion");
+            return e > 0f && (e < 0.99f || XposedHelpers.getStaticBooleanField(panel, "tracking"));
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            return false;
+        }
     }
 
     // Stops the callers from using an inlined copy of lockScreenUp (LSPosed only).
