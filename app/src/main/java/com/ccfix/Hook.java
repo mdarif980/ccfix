@@ -1,5 +1,6 @@
 package com.ccfix;
 
+import android.content.Context;
 import android.view.View;
 import android.view.ViewGroup;
 import de.robv.android.xposed.*;
@@ -9,6 +10,7 @@ import java.lang.reflect.Member;
 public class Hook implements IXposedHookLoadPackage {
     private static final String PKG = "dev.flexy.controlcenter.";
     private static volatile boolean done;
+    private static float drag; // pixels pulled down on the lock screen
     // > 0 while the Notification Center itself is asking about the lock screen
     private static final ThreadLocal<int[]> DEPTH = new ThreadLocal<int[]>() {
         @Override protected int[] initialValue() { return new int[1]; }
@@ -26,7 +28,8 @@ public class Hook implements IXposedHookLoadPackage {
                 done = true;
                 try {
                     install(c);
-                    diagnose(c, ((View) m.args[0]).getContext().getClassLoader());
+                    Context context = ((View) m.args[0]).getContext();
+                    followDrag(c, context.getResources().getDisplayMetrics().density, context.getClassLoader());
                     XposedBridge.log("CCFix: installed");
                 } catch (Throwable t) {
                     XposedBridge.log(t);
@@ -37,7 +40,6 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static void install(Class<?> center) throws Exception {
         final Class<?> host = Class.forName(PKG + "CCHost", false, center.getClassLoader());
-        final Class<?> panel = Class.forName(PKG + "ControlCenter", false, center.getClassLoader());
         XC_MethodHook scope = new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam m) { DEPTH.get()[0]++; }
             @Override protected void afterHookedMethod(MethodHookParam m) { DEPTH.get()[0]--; }
@@ -52,60 +54,50 @@ public class Hook implements IXposedHookLoadPackage {
                 if (DEPTH.get()[0] <= 0 || !Boolean.TRUE.equals(m.getResult())) return;
                 // 2 = shade pulled down over the lock screen; 1 = lock screen, possibly mid-drag
                 int state = XposedHelpers.getStaticIntField(host, "barState");
-                if (state == 2 || (state == 1 && dragging(panel))) m.setResult(false);
+                if (state != 1) drag = 0f;
+                if (state == 2 || (state == 1 && drag > 0f)) m.setResult(false);
             }
         });
     }
 
-    // Diagnostic build: writes the values to the LSPosed log whenever they change.
-    private static String last = "";
-
-    private static void diagnose(Class<?> center, ClassLoader systemUi) throws Exception {
-        ClassLoader cl = center.getClassLoader();
-        final Class<?> host = Class.forName(PKG + "CCHost", false, cl);
-        final Class<?> panel = Class.forName(PKG + "ControlCenter", false, cl);
-        XC_MethodHook log = new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam m) {
+    // On the lock screen the panel "expansion" stays at 1.0 while the shade is pulled, so
+    // only One UI's drag-down amount shows that a finger is pulling it.
+    private static void followDrag(final Class<?> center, final float density, ClassLoader systemUi) throws Exception {
+        final Class<?> host = Class.forName(PKG + "CCHost", false, center.getClassLoader());
+        XC_MethodHook onDrag = new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam m) {
                 try {
-                    float e = XposedHelpers.getStaticFloatField(panel, "expansion");
-                    String now = "state=" + XposedHelpers.getStaticIntField(host, "barState")
-                            + " split=" + XposedHelpers.getStaticIntField(panel, "splitState")
-                            + " exp=" + Math.round(e * 10) / 10f
-                            + " track=" + XposedHelpers.getStaticBooleanField(panel, "tracking");
-                    if (m.method.getName().toLowerCase().contains("drag")) now += " via " + m.method.getName();
-                    if (!now.equals(last)) {
-                        last = now;
-                        XposedBridge.log("CCFix " + now);
-                    }
+                    float amount = (Float) m.args[0];
+                    if (XposedHelpers.getStaticIntField(host, "barState") != 1) amount = 0f;
+                    if (amount == drag) return;
+                    if (drag == 0f) XposedBridge.log("CCFix: drag started");
+                    drag = amount;
+                    XposedHelpers.callStaticMethod(center, "update");
                 } catch (Throwable t) {
                     XposedBridge.log(t);
                 }
             }
         };
-        XposedBridge.hookAllMethods(center, "update", log);
-        XposedBridge.hookAllMethods(panel, "onExpansion", log);
-        XposedBridge.hookAllMethods(panel, "onSplitState", log);
-        try {
-            Class<?> drag = Class.forName(
-                    "com.android.systemui.statusbar.LockscreenShadeTransitionController", false, systemUi);
-            for (java.lang.reflect.Method method : drag.getDeclaredMethods()) {
-                if (method.getName().toLowerCase().contains("dragdownamount")) XposedBridge.hookMethod(method, log);
+        Class<?> controller = Class.forName(
+                "com.android.systemui.statusbar.LockscreenShadeTransitionController", false, systemUi);
+        int hooked = 0;
+        for (java.lang.reflect.Method method : controller.getDeclaredMethods()) {
+            Class<?>[] args = method.getParameterTypes();
+            if (method.getName().startsWith("setDragDownAmount") && args.length == 1 && args[0] == float.class) {
+                XposedBridge.hookMethod(method, onDrag);
+                hooked++;
             }
-        } catch (Throwable t) {
-            XposedBridge.log(t);
         }
-    }
-
-    // True while the shade is being pulled down, before the state has changed to 2.
-    // A lock screen at rest is neither tracked by a finger nor partly expanded.
-    private static boolean dragging(Class<?> panel) {
-        try {
-            float e = XposedHelpers.getStaticFloatField(panel, "expansion");
-            return e > 0f && (e < 0.99f || XposedHelpers.getStaticBooleanField(panel, "tracking"));
-        } catch (Throwable t) {
-            XposedBridge.log(t);
-            return false;
-        }
+        XposedBridge.log("CCFix: drag hooks = " + hooked);
+        // Fade the Notification Center in with the finger instead of showing it all at once.
+        XposedBridge.hookAllMethods(center, "show", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam m) {
+                if (drag <= 0f || XposedHelpers.getStaticIntField(host, "barState") != 1) return;
+                for (int i = 0; i < m.args.length; i++) {
+                    if (m.args[i] instanceof Float) m.args[i] = Math.min(1f, drag / (160f * density));
+                }
+            }
+        });
     }
 
     // Stops the callers from using an inlined copy of lockScreenUp (LSPosed only).
